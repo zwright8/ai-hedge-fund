@@ -22,6 +22,8 @@ This system employs several agents working together:
 16. Risk Manager - Calculates risk metrics and sets position limits
 17. Portfolio Manager - Makes final trading decisions and generates orders
 
+For strategy design notes focused on pure alpha generation, risk-adjusted sizing, and portfolio construction, see [Pure Alpha Strategy Framework](docs/strategy-framework.md).
+
 <img width="1042" alt="Screenshot 2025-03-22 at 6 19 07 PM" src="https://github.com/user-attachments/assets/cbae3dcf-b571-490d-b0ad-3f0f035ac0d4" />
 
 Note: the system does not actually make any trades.
