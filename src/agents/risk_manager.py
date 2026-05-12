@@ -13,6 +13,7 @@ MAX_POSITION_PCT = 0.20
 TARGET_POSITION_VOLATILITY = 0.15
 MIN_CONVICTION_SCALAR = 0.35
 MIN_ABSOLUTE_CONSENSUS_TO_ENTER = 0.15
+MIN_ALPHA_SCORE_TO_TRADE = 0.18
 TRADING_DAYS = 252
 
 
@@ -102,13 +103,19 @@ def calculate_consensus_score(analyst_signals: dict, ticker: str) -> dict:
     else:
         consensus_signal = "neutral"
 
+    participating_agents = bullish_count + bearish_count + neutral_count
+    dominant_count = max(bullish_count, bearish_count, neutral_count)
+    agreement_ratio = dominant_count / participating_agents if participating_agents > 0 else 0.0
+
     return {
         "signal": consensus_signal,
         "score": float(consensus_score),
-        "participating_agents": bullish_count + bearish_count + neutral_count,
+        "participating_agents": participating_agents,
         "bullish_count": bullish_count,
         "bearish_count": bearish_count,
         "neutral_count": neutral_count,
+        "agreement_ratio": float(agreement_ratio),
+        "confidence_weight": float(total_weight),
     }
 
 
@@ -150,14 +157,49 @@ def calculate_alpha_assessment(consensus: dict, metrics: dict) -> dict:
     annualized_volatility = float(metrics.get("annualized_volatility", 0.0))
     volatility_penalty = 1.0 + max(0.0, annualized_volatility - TARGET_POSITION_VOLATILITY)
     trend_bonus = 1.0 + (0.25 * max(0.0, momentum_alignment))
-    risk_reward_score = abs(consensus_score) * trend_bonus / volatility_penalty
+    agreement_ratio = float(consensus.get("agreement_ratio", 0.0))
+    breadth_bonus = 0.5 + (0.5 * agreement_ratio)
+    risk_reward_score = abs(consensus_score) * breadth_bonus * trend_bonus / volatility_penalty
+    signed_alpha_score = direction * risk_reward_score
+
+    if risk_reward_score >= 0.65:
+        edge_quality = "strong"
+    elif risk_reward_score >= 0.35:
+        edge_quality = "moderate"
+    elif risk_reward_score >= MIN_ALPHA_SCORE_TO_TRADE:
+        edge_quality = "watchlist"
+    else:
+        edge_quality = "weak"
 
     return {
         "direction": "long" if direction > 0 else "short" if direction < 0 else "none",
         "blended_momentum": float(blended_momentum),
         "momentum_alignment": float(momentum_alignment),
         "risk_reward_score": float(risk_reward_score),
+        "signed_alpha_score": float(signed_alpha_score),
+        "edge_quality": edge_quality,
     }
+
+
+def rank_alpha_opportunities(risk_analysis: dict) -> dict:
+    """Rank opportunities cross-sectionally so capital is allocated to the best edges first."""
+    ranked_tickers = sorted(
+        risk_analysis,
+        key=lambda ticker: risk_analysis[ticker].get("alpha_assessment", {}).get("risk_reward_score", 0.0),
+        reverse=True,
+    )
+    universe_size = len(ranked_tickers)
+
+    for rank, ticker in enumerate(ranked_tickers, start=1):
+        alpha_assessment = risk_analysis[ticker].setdefault("alpha_assessment", {})
+        risk_reward_score = float(alpha_assessment.get("risk_reward_score", 0.0))
+        percentile = 1.0 - ((rank - 1) / max(universe_size, 1))
+        is_tradable = risk_reward_score >= MIN_ALPHA_SCORE_TO_TRADE
+        alpha_assessment["opportunity_rank"] = rank
+        alpha_assessment["opportunity_percentile"] = float(percentile)
+        alpha_assessment["is_tradable"] = is_tradable
+
+    return risk_analysis
 
 
 def risk_management_agent(state: AgentState, agent_id: str = "risk_management_agent"):
@@ -281,6 +323,8 @@ def risk_management_agent(state: AgentState, agent_id: str = "risk_management_ag
         }
 
         progress.update_status(agent_id, None, "Done")
+
+    risk_analysis = rank_alpha_opportunities(risk_analysis)
 
     message = HumanMessage(
         content=json.dumps(risk_analysis),

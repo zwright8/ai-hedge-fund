@@ -29,7 +29,11 @@ The risk manager now starts from a hard per-name concentration cap and scales it
 - **Momentum confirmation**: aligned 63/126-day momentum can modestly increase the risk budget, while adverse momentum lowers the risk/reward assessment.
 - **Existing exposure**: current long/short exposure is deducted before calculating additional capacity.
 
-This turns `remaining_position_limit` into an alpha-aware risk budget rather than a fixed 20% allocation, and exposes an `alpha_assessment` with direction, blended momentum, momentum alignment, and risk/reward score for downstream decisioning.
+This turns `remaining_position_limit` into an alpha-aware risk budget rather than a fixed 20% allocation, and exposes an `alpha_assessment` with direction, blended momentum, momentum alignment, risk/reward score, signed alpha score, opportunity rank, percentile, and tradability flag for downstream decisioning.
+
+## Cross-Sectional Alpha Ranking
+
+After individual ticker scoring, opportunities are ranked across the active universe. The portfolio manager should allocate scarce capital and margin to the highest-ranked tradable alpha first. Low-ranked or below-threshold ideas can still be monitored, but they should not consume new risk budget until their consensus, trend confirmation, or risk/reward profile improves.
 
 ## Portfolio Manager Decision Rules
 
@@ -40,7 +44,8 @@ The portfolio manager should:
 3. Prefer short exposure when consensus is bearish and margin/risk budgets permit it.
 4. Scale down or hold when signals conflict, volatility is elevated, or drawdown indicates unrewarded tail risk.
 5. Preserve cash when opportunity quality is poor; idle cash is better than forced exposure.
-6. Treat the LLM decision as an intent that must pass deterministic guardrails for signal alignment, cash, margin, risk regime, and per-name position capacity before it becomes an executable order.
+6. Treat the LLM decision as an intent that must pass deterministic guardrails for alpha tradability, signal alignment, cash, margin, risk regime, and per-name position capacity before it becomes an executable order.
+7. Process executable intents in descending alpha-score order so lower-quality ideas do not consume cash or margin before better opportunities.
 
 ## Next Research Extensions
 

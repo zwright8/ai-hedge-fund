@@ -8,6 +8,8 @@ from typing_extensions import Literal
 from src.utils.progress import progress
 from src.utils.llm import call_llm
 
+MIN_ALPHA_SCORE_TO_TRADE = 0.18
+
 
 class PortfolioDecision(BaseModel):
     action: Literal["buy", "sell", "short", "cover", "hold"]
@@ -118,11 +120,16 @@ def apply_portfolio_risk_controls(
     portfolio: dict[str, float],
 ) -> PortfolioManagerOutput:
     """Clamp LLM decisions to deterministic risk, cash, margin, and signal-alignment limits."""
-    controlled_decisions = {}
+    decisions_by_ticker = {}
     cash = float(portfolio.get("cash", 0.0))
     margin_requirement = float(portfolio.get("margin_requirement", 0.0))
+    ordered_tickers = sorted(
+        tickers,
+        key=lambda ticker: risk_analysis_by_ticker.get(ticker, {}).get("alpha_assessment", {}).get("risk_reward_score", 0.0),
+        reverse=True,
+    )
 
-    for ticker in tickers:
+    for ticker in ordered_tickers:
         decision = result.decisions.get(ticker, PortfolioDecision(action="hold", quantity=0, confidence=0.0, reasoning="Missing LLM decision; defaulting to hold"))
         current_price = float(current_prices.get(ticker, 0.0) or 0.0)
         position = portfolio.get("positions", {}).get(ticker, {})
@@ -134,6 +141,9 @@ def apply_portfolio_risk_controls(
         consensus_signal = consensus.get("signal", "neutral")
         consensus_score = float(consensus.get("score", 0.0) or 0.0)
         risk_regime = risk_data.get("risk_metrics", {}).get("risk_regime", "unknown")
+        alpha_assessment = risk_data.get("alpha_assessment", {})
+        is_tradable_alpha = bool(alpha_assessment.get("is_tradable", False))
+        risk_reward_score = float(alpha_assessment.get("risk_reward_score", 0.0) or 0.0)
 
         action = decision.action
         quantity = max(0, int(decision.quantity or 0))
@@ -143,7 +153,10 @@ def apply_portfolio_risk_controls(
             action, quantity = "hold", 0
             control_notes.append("risk control: missing current price")
         elif action == "buy":
-            if short_shares > 0:
+            if not is_tradable_alpha or risk_reward_score < MIN_ALPHA_SCORE_TO_TRADE:
+                action, quantity = "hold", 0
+                control_notes.append("risk control: buy blocked because alpha score is below trade threshold")
+            elif short_shares > 0:
                 action, quantity = "hold", 0
                 control_notes.append("risk control: buy blocked while short; cover first")
             elif consensus_signal != "bullish":
@@ -156,7 +169,10 @@ def apply_portfolio_risk_controls(
                 affordable_shares = int(cash / current_price)
                 quantity = min(quantity, allowed_new_shares, affordable_shares)
         elif action == "short":
-            if long_shares > 0:
+            if not is_tradable_alpha or risk_reward_score < MIN_ALPHA_SCORE_TO_TRADE:
+                action, quantity = "hold", 0
+                control_notes.append("risk control: short blocked because alpha score is below trade threshold")
+            elif long_shares > 0:
                 action, quantity = "hold", 0
                 control_notes.append("risk control: short blocked while long; sell first")
             elif consensus_signal != "bearish":
@@ -191,13 +207,14 @@ def apply_portfolio_risk_controls(
         if control_notes:
             reasoning = f"{reasoning} ({'; '.join(control_notes)})"
 
-        controlled_decisions[ticker] = PortfolioDecision(
+        decisions_by_ticker[ticker] = PortfolioDecision(
             action=action,
             quantity=quantity,
             confidence=decision.confidence,
             reasoning=reasoning,
         )
 
+    controlled_decisions = {ticker: decisions_by_ticker[ticker] for ticker in tickers if ticker in decisions_by_ticker}
     return PortfolioManagerOutput(decisions=controlled_decisions)
 
 
@@ -241,8 +258,9 @@ def generate_trading_decision(
               - The max_shares values are pre-calculated from risk-adjusted position limits
               - Consider both long and short opportunities based on signals
               - Optimize for total return by taking the highest-conviction asymmetric opportunities first
-              - Minimize risk by respecting the risk analysis for volatility, drawdown, consensus, and target weight
-              - Avoid adding to low-conviction or high-risk-regime names unless the expected reward is exceptional
+              - Minimize risk by respecting the risk analysis for volatility, drawdown, consensus, alpha score, and target weight
+              - Prioritize top-ranked tradable alpha opportunities before lower-ranked ideas
+              - Avoid adding to low-conviction, non-tradable, or high-risk-regime names unless the expected reward is exceptional
 
               Available Actions:
               - "buy": Open or add to long position
@@ -254,7 +272,7 @@ def generate_trading_decision(
               Inputs:
               - signals_by_ticker: dictionary of ticker → signals
               - max_shares: maximum shares allowed per ticker after risk adjustment
-              - risk_analysis_by_ticker: risk budgets, target weights, volatility, drawdown, momentum, and consensus scores
+              - risk_analysis_by_ticker: risk budgets, target weights, volatility, drawdown, momentum, consensus scores, alpha scores, opportunity ranks, and tradability flags
               - portfolio_cash: current cash in portfolio
               - portfolio_positions: current positions (both long and short)
               - current_prices: current prices for each ticker
@@ -302,7 +320,8 @@ def generate_trading_decision(
               PURE ALPHA OBJECTIVE:
               - Prefer longs when consensus is bullish, risk-adjusted limit is meaningful, and momentum/drawdown do not imply unrewarded downside risk.
               - Prefer shorts when consensus is bearish and risk metrics permit the exposure.
-              - Size larger only when conviction, trend, and risk budget agree; otherwise scale down or hold.
+              - Size larger only when conviction, trend, alpha rank, and risk budget agree; otherwise scale down or hold.
+              - Do not open new longs or shorts when alpha_assessment.is_tradable is false.
               - Preserve optionality: holding cash is acceptable when risk-adjusted opportunity quality is weak.
 
               Output strictly in JSON with the following structure:
